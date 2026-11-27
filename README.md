@@ -122,10 +122,23 @@ One message per batch, not per alert (Pushover is rate limited and has a monthly
 
 Times are shown in the plant's timezone and the whole batch links back to the alarm view.
 
-**Priority** — `PUSHOVER_PRIORITY=auto` (default) sends priority `1` (high, bypasses quiet hours) when the
-batch contains any critical alert, otherwise `0`. Set `-2`, `-1`, `0`, `1` or `2` to force a value; `2`
-(emergency) automatically adds `PUSHOVER_RETRY`/`PUSHOVER_EXPIRE` because Pushover rejects emergency
-messages without them, and repeats until you acknowledge it. Test messages are always priority `0`.
+**Priority** — `PUSHOVER_PRIORITY=auto` (default) maps severity to priority:
+
+| Batch contains | Priority |
+| --- | --- |
+| error-level alert (critical / fault) | **2** — emergency, repeats until acknowledged |
+| warning | **0** — normal |
+| info / unknown | **0** — normal |
+| only the monitor failing (check error) | **0** (`PUSHOVER_ERROR_PRIORITY`) |
+| test message | **0** — always |
+
+Emergency is reserved for real FoxESS faults: a *warning* never nags you until you acknowledge it, and
+neither does the monitor's own failure. Priority `2` automatically adds `PUSHOVER_RETRY`/`PUSHOVER_EXPIRE`
+(Pushover rejects emergency messages without them) and keeps repeating every `PUSHOVER_RETRY` seconds —
+default **300 s** for up to an hour, i.e. at most 12 messages per critical alert, which protects the
+monthly quota. Set `PUSHOVER_CRITICAL_PRIORITY=1` to make error-level alerts "high" (bypasses quiet
+hours) instead of emergency, and `PUSHOVER_ERROR_PRIORITY=2` if you do want the monitor's own failures to
+page you.
 
 ## What gets sent
 
@@ -191,13 +204,15 @@ Everything is read from the environment. Defaults in brackets.
 | --- | --- |
 | `PUSHOVER_TOKEN` | Application API token from <https://pushover.net/apps> |
 | `PUSHOVER_USER` | User key(s), comma separated; a delivery group key also works |
-| `PUSHOVER_PRIORITY` | [`auto`] `auto`, `-2`, `-1`, `0`, `1` or `2` |
+| `PUSHOVER_PRIORITY` | [`auto`] `auto`, `-2`, `-1`, `0`, `1` or `2` (overrides the mapping) |
+| `PUSHOVER_CRITICAL_PRIORITY` | [`2`] Priority for batches with an error-level alert |
+| `PUSHOVER_ERROR_PRIORITY` | [`0`] Priority for the monitor's own failures |
 | `PUSHOVER_MAX_ALERTS` | [`5`] Alerts listed per message, the rest summarised as `+N more` |
 | `PUSHOVER_TITLE_PREFIX` | [`[FoxESS]`] |
 | `PUSHOVER_DEVICE` | Optional devices to target (`phone,tablet`); default all |
 | `PUSHOVER_SOUND` | Optional [sound](https://pushover.net/api#sounds) |
 | `PUSHOVER_URL_TITLE` | [`Open FoxESS Cloud`] Link text for the alarm view |
-| `PUSHOVER_RETRY` / `PUSHOVER_EXPIRE` | [`60` / `3600`] Only used with priority `2` |
+| `PUSHOVER_RETRY` / `PUSHOVER_EXPIRE` | [`300` / `3600`] Only used with priority `2` |
 | `PUSHOVER_API_URL` | [`https://api.pushover.net/1/messages.json`] Override for tests/proxies |
 | `PUSHOVER_TIMEOUT_MS` | [`15000`] Per-request timeout |
 

@@ -141,6 +141,8 @@ test('notification channels default to email and can be combined', () => {
   assert.deepEqual(both.notify.channels, ['email', 'pushover']);
   assert.deepEqual(both.pushover.users, ['user-key', 'second-key']);
   assert.equal(both.pushover.priority, 'auto');
+  assert.equal(both.pushover.criticalPriority, '2');
+  assert.equal(both.pushover.errorPriority, '0');
   assert.equal(both.pushover.maxAlerts, 5);
 });
 
@@ -181,6 +183,17 @@ test('unknown channels and invalid pushover priorities are rejected', () => {
   assert.throws(
     () => loadConfig({ ...MINIMAL, NOTIFY_CHANNELS: 'pushover', PUSHOVER_TOKEN: 't', PUSHOVER_USER: 'u', PUSHOVER_PRIORITY: '9' }),
     /PUSHOVER_PRIORITY/,
+  );
+  assert.throws(
+    () =>
+      loadConfig({
+        ...MINIMAL,
+        NOTIFY_CHANNELS: 'pushover',
+        PUSHOVER_TOKEN: 't',
+        PUSHOVER_USER: 'u',
+        PUSHOVER_CRITICAL_PRIORITY: 'emergency',
+      }),
+    /PUSHOVER_CRITICAL_PRIORITY/,
   );
   assert.equal(
     loadConfig({ ...MINIMAL, NOTIFY_CHANNELS: 'pushover', PUSHOVER_TOKEN: 't', PUSHOVER_USER: 'u', PUSHOVER_PRIORITY: '-1' }).pushover

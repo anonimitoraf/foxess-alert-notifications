@@ -5,11 +5,13 @@
  * rate limited to a few messages per second and a monthly quota; the batch is
  * summarised into <=1024 characters with a link to the dashboard.
  *
- * Priority mapping with `PUSHOVER_PRIORITY=auto`:
- *   any critical alert -> 1 (high, bypasses quiet hours)
- *   otherwise          -> 0 (normal)
- * Explicit -2..2 can be configured; 2 (emergency) adds retry/expire because
- * Pushover rejects emergency messages without them.
+ * Priority mapping with `PUSHOVER_PRIORITY=auto` (the default):
+ *   any error/critical alert -> PUSHOVER_CRITICAL_PRIORITY (2 = emergency)
+ *   warnings, info, unknown  -> 0 (normal)
+ * The tool's own check failures use PUSHOVER_ERROR_PRIORITY (0 by default) and
+ * test messages are always 0, so emergency is reserved for real FoxESS faults.
+ * Priority 2 always carries retry/expire because Pushover rejects emergency
+ * messages without them.
  */
 
 import { summarize, severityRank } from '../alerts.js';
@@ -49,8 +51,10 @@ function shortWhen(iso, timeZone) {
 }
 
 function resolvePriority(config, alerts) {
+  // An explicit PUSHOVER_PRIORITY wins over the severity mapping.
   if (config.pushover.priority !== 'auto') return Number(config.pushover.priority);
-  return alerts.some((alert) => alert.severity === 'critical') ? 1 : 0;
+  const hasError = alerts.some((alert) => alert.severity === 'critical');
+  return hasError ? Number(config.pushover.criticalPriority) : 0;
 }
 
 function trim(value, limit) {
@@ -103,7 +107,8 @@ export function buildFailureNotification({ error, attempts = 1, config }) {
   return {
     title: trim(`${config.pushover.titlePrefix} alert check failed`, TITLE_LIMIT),
     message: `The FoxESS alert check failed${attempts > 1 ? ` after ${attempts} attempts` : ''}.\n\n${message}`,
-    priority: 0,
+    // The monitor failing is not a FoxESS fault: normal priority unless asked.
+    priority: Number(config.pushover.errorPriority),
   };
 }
 

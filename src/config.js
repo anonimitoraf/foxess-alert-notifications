@@ -75,6 +75,15 @@ function readJson(env, key, fallback) {
   }
 }
 
+/** Pushover priority: an integer -2..2. */
+function readPriority(env, key, fallback) {
+  const value = (readString(env, key, fallback) || fallback).toLowerCase();
+  if (!['-2', '-1', '0', '1', '2'].includes(value)) {
+    throw new ConfigError(`${key} must be one of -2, -1, 0, 1, 2`);
+  }
+  return value;
+}
+
 function readRegex(env, key, fallback) {
   const raw = readString(env, key);
   if (!raw) return fallback;
@@ -221,13 +230,19 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
       devices: readList(env, 'PUSHOVER_DEVICE'),
       sound: readString(env, 'PUSHOVER_SOUND'),
       priority: pushoverPriority,
+      // Emergency (2) is reserved for error-level FoxESS alerts; warnings and
+      // below stay normal (0) so a warning never nags until acknowledged.
+      criticalPriority: readPriority(env, 'PUSHOVER_CRITICAL_PRIORITY', '2'),
+      errorPriority: readPriority(env, 'PUSHOVER_ERROR_PRIORITY', '0'),
       titlePrefix: readString(env, 'PUSHOVER_TITLE_PREFIX', '[FoxESS]'),
       urlTitle: readString(env, 'PUSHOVER_URL_TITLE', 'Open FoxESS Cloud'),
       maxAlerts: readInt(env, 'PUSHOVER_MAX_ALERTS', 5, { min: 1, max: 20 }),
       apiUrl: readString(env, 'PUSHOVER_API_URL', 'https://api.pushover.net/1/messages.json'),
       timeoutMs: readInt(env, 'PUSHOVER_TIMEOUT_MS', 15_000, { min: 1_000, max: 120_000 }),
       // Only used when an explicit priority of 2 (emergency) is configured.
-      retry: readInt(env, 'PUSHOVER_RETRY', 60, { min: 30, max: 3600 }),
+      // Emergency repeats until acknowledged; 5 minutes x 1h = at most 12
+      // messages per critical alert, which keeps the monthly quota sane.
+      retry: readInt(env, 'PUSHOVER_RETRY', 300, { min: 30, max: 3600 }),
       expire: readInt(env, 'PUSHOVER_EXPIRE', 3600, { min: 60, max: 10800 }),
     },
     mail: {

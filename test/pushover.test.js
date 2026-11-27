@@ -51,7 +51,7 @@ test('alert notifications summarise the batch', () => {
   });
 
   assert.equal(built.title, '[FoxESS] 2 alerts · 1 critical, 1 warning');
-  assert.equal(built.priority, 1, 'a critical alert raises the priority');
+  assert.equal(built.priority, 2, 'an error-level alert escalates to emergency');
   assert.equal(built.url, 'https://www.foxesscloud.com/v2/plants/alarm?GROUPID=1');
   assert.equal(built.urlTitle, 'Open FoxESS Cloud');
   // 13:30 local (AEST), not 03:30 UTC
@@ -59,15 +59,45 @@ test('alert notifications summarise the batch', () => {
   assert.match(built.message, /\[WARN\] 07\/08 11:00 Battery Low Temperature/);
 });
 
-test('priority stays normal without critical alerts, and can be overridden', () => {
-  const normal = buildAlertNotification({ alerts: [alert({ severity: 'warning' })], config: configFor('http://x/y') });
-  assert.equal(normal.priority, 0);
+test('warnings and lower severities stay at normal priority', () => {
+  for (const severity of ['warning', 'info', 'unknown']) {
+    const built = buildAlertNotification({ alerts: [alert({ severity })], config: configFor('http://x/y') });
+    assert.equal(built.priority, 0, `${severity} must not be emergency`);
+  }
+});
 
+test('the severity mapping can be overridden globally', () => {
   const quiet = buildAlertNotification({
     alerts: [alert()],
     config: configFor('http://x/y', { PUSHOVER_PRIORITY: '-1' }),
   });
-  assert.equal(quiet.priority, -1);
+  assert.equal(quiet.priority, -1, 'an explicit PUSHOVER_PRIORITY wins over the mapping');
+});
+
+test('the error-level priority is configurable', () => {
+  const high = buildAlertNotification({
+    alerts: [alert()],
+    config: configFor('http://x/y', { PUSHOVER_CRITICAL_PRIORITY: '1' }),
+  });
+  assert.equal(high.priority, 1, 'high instead of emergency');
+
+  const quiet = buildAlertNotification({
+    alerts: [alert()],
+    config: configFor('http://x/y', { PUSHOVER_CRITICAL_PRIORITY: '0' }),
+  });
+  assert.equal(quiet.priority, 0);
+});
+
+test('check failures are normal priority by default and never emergency', () => {
+  const config = configFor('http://x/y');
+  assert.equal(buildFailureNotification({ error: new Error('boom'), config }).priority, 0);
+
+  // Opt-in escalation for the monitor itself.
+  const escalated = buildFailureNotification({
+    error: new Error('boom'),
+    config: configFor('http://x/y', { PUSHOVER_ERROR_PRIORITY: '2' }),
+  });
+  assert.equal(escalated.priority, 2);
 });
 
 test('long batches are truncated and mention how many were omitted', () => {
@@ -106,7 +136,8 @@ test('delivers a form post with the expected fields', async () => {
   const server = await startPushoverServer();
   try {
     const channel = createPushoverChannel(configFor(server.url), silent);
-    const payload = channel.buildAlerts({ alerts: [alert()], sources: [] });
+    // A warning has no retry/expire, which keeps this assertion simple.
+    const payload = channel.buildAlerts({ alerts: [alert({ severity: 'warning' })], sources: [] });
     await channel.deliver(payload);
 
     assert.equal(server.requests.length, 1);
@@ -115,7 +146,7 @@ test('delivers a form post with the expected fields', async () => {
     assert.equal(params.user, 'user-key');
     assert.equal(params.title, payload.title);
     assert.equal(params.message, payload.message);
-    assert.equal(params.priority, '1');
+    assert.equal(params.priority, '0');
     assert.match(headers['content-type'], /application\/x-www-form-urlencoded/);
     assert.ok(!Object.keys(params).includes('retry'), 'retry is only for emergency priority');
   } finally {
@@ -152,19 +183,30 @@ test('device and sound are forwarded when configured', async () => {
   }
 });
 
-test('emergency priority includes retry and expire', async () => {
+test('error-level alerts send an emergency with retry and expire by default', async () => {
+  const server = await startPushoverServer();
+  try {
+    const channel = createPushoverChannel(configFor(server.url), silent);
+    await channel.deliver(channel.buildAlerts({ alerts: [alert()], sources: [] }));
+    const { params } = server.requests[0];
+    assert.equal(params.priority, '2', 'critical alerts page until acknowledged');
+    assert.equal(params.retry, '300');
+    assert.equal(params.expire, '3600');
+  } finally {
+    await server.close();
+  }
+});
+
+test('emergency retry and expire are configurable', async () => {
   const server = await startPushoverServer();
   try {
     const channel = createPushoverChannel(
-      configFor(server.url, { PUSHOVER_PRIORITY: '2', PUSHOVER_RETRY: '90', PUSHOVER_EXPIRE: '7200' }),
+      configFor(server.url, { PUSHOVER_RETRY: '90', PUSHOVER_EXPIRE: '7200' }),
       silent,
     );
-    // Test messages are always priority 0, so build a real alert payload.
     await channel.deliver(channel.buildAlerts({ alerts: [alert()], sources: [] }));
-    const { params } = server.requests[0];
-    assert.equal(params.priority, '2');
-    assert.equal(params.retry, '90');
-    assert.equal(params.expire, '7200');
+    assert.equal(server.requests[0].params.retry, '90');
+    assert.equal(server.requests[0].params.expire, '7200');
   } finally {
     await server.close();
   }
