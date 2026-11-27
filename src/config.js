@@ -127,6 +127,16 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
     throw new ConfigError('FOXESS_ALERT_SCOPE must be "active", "history" or "both"');
   }
 
+  const channels = readList(env, 'NOTIFY_CHANNELS', ['email']).map((channel) => channel.toLowerCase());
+  if (!channels.length) {
+    throw new ConfigError('NOTIFY_CHANNELS must list at least one channel (email, pushover)');
+  }
+
+  const pushoverPriority = (readString(env, 'PUSHOVER_PRIORITY', 'auto') || 'auto').toLowerCase();
+  if (pushoverPriority !== 'auto' && !['-2', '-1', '0', '1', '2'].includes(pushoverPriority)) {
+    throw new ConfigError('PUSHOVER_PRIORITY must be "auto" or one of -2, -1, 0, 1, 2');
+  }
+
   const baseUrl = trimTrailingSlash(readString(env, 'FOXESS_BASE_URL', 'https://www.foxesscloud.com'));
   const loginRoute = readString(env, 'FOXESS_LOGIN_ROUTE', '/login');
   const alertsRoutes = readList(env, 'FOXESS_ALERTS_ROUTES', ['/bus/alarm']);
@@ -202,6 +212,24 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
       stateRetentionDays: readInt(env, 'STATE_RETENTION_DAYS', 30, { min: 1, max: 3650 }),
       maxAlertsPerEmail: readInt(env, 'MAX_ALERTS_PER_EMAIL', 50, { min: 1, max: 500 }),
     },
+    notify: {
+      channels,
+    },
+    pushover: {
+      token: readString(env, 'PUSHOVER_TOKEN'),
+      users: readList(env, 'PUSHOVER_USER'),
+      devices: readList(env, 'PUSHOVER_DEVICE'),
+      sound: readString(env, 'PUSHOVER_SOUND'),
+      priority: pushoverPriority,
+      titlePrefix: readString(env, 'PUSHOVER_TITLE_PREFIX', '[FoxESS]'),
+      urlTitle: readString(env, 'PUSHOVER_URL_TITLE', 'Open FoxESS Cloud'),
+      maxAlerts: readInt(env, 'PUSHOVER_MAX_ALERTS', 5, { min: 1, max: 20 }),
+      apiUrl: readString(env, 'PUSHOVER_API_URL', 'https://api.pushover.net/1/messages.json'),
+      timeoutMs: readInt(env, 'PUSHOVER_TIMEOUT_MS', 15_000, { min: 1_000, max: 120_000 }),
+      // Only used when an explicit priority of 2 (emergency) is configured.
+      retry: readInt(env, 'PUSHOVER_RETRY', 60, { min: 30, max: 3600 }),
+      expire: readInt(env, 'PUSHOVER_EXPIRE', 3600, { min: 60, max: 10800 }),
+    },
     mail: {
       transport,
       jsonDir: readString(env, 'MAIL_JSON_DIR', './outbox'),
@@ -261,9 +289,22 @@ function validateConfig(config, { requireCredentials = true } = {}) {
     problems.push('FOXESS_PAGE_ACTIONS must be a JSON array of action objects');
   }
 
+  const unknownChannels = config.notify.channels.filter((channel) => !['email', 'pushover'].includes(channel));
+  if (unknownChannels.length) {
+    problems.push(`NOTIFY_CHANNELS contains unknown channel(s): ${[...new Set(unknownChannels)].join(', ')} (supported: email, pushover)`);
+  }
+
+  const emailEnabled = config.notify.channels.includes('email');
+  const pushoverEnabled = config.notify.channels.includes('pushover');
+
+  if (pushoverEnabled) {
+    if (!config.pushover.token) problems.push('PUSHOVER_TOKEN is required when the pushover channel is enabled');
+    if (!config.pushover.users.length) problems.push('PUSHOVER_USER is required when the pushover channel is enabled');
+  }
+
   if (config.runtime.dryRun) {
-    // Nothing to validate: we never touch SMTP in dry-run mode.
-  } else if (config.mail.transport === 'smtp') {
+    // Nothing to validate: we never touch SMTP or Pushover in dry-run mode.
+  } else if (emailEnabled && config.mail.transport === 'smtp') {
     if (!config.mail.host) problems.push('SMTP_HOST is required (or set DRY_RUN=true)');
     if (!config.mail.to.length) problems.push('MAIL_TO is required (comma separated list of recipients)');
     if (config.mail.user && !config.mail.pass) problems.push('SMTP_PASS is required when SMTP_USER is set');

@@ -83,7 +83,51 @@ Things worth knowing (all verified against the live API):
 
 ---
 
-## What gets emailed
+## Notification channels
+
+`NOTIFY_CHANNELS` decides where alerts go — any combination of `email` and `pushover`
+(default is `email` alone):
+
+```ini
+NOTIFY_CHANNELS=email,pushover
+```
+
+A message counts as delivered when **at least one** channel accepts it; if every channel fails the run is
+retried on the next poll and nothing is marked as seen (so no alert is lost).
+
+### Pushover
+
+1. Create an application at <https://pushover.net/apps> → copy its **API token**.
+2. Copy your **user key** from <https://pushover.net> (a delivery *group* key works too).
+3. Set them and enable the channel:
+
+```ini
+NOTIFY_CHANNELS=email,pushover
+PUSHOVER_TOKEN=your-application-token
+PUSHOVER_USER=your-user-key
+```
+
+Verify with `node src/index.js --test-notify` (or `docker compose run --rm foxess-alerts node src/index.js --test-notify`).
+
+One message per batch, not per alert (Pushover is rate limited and has a monthly quota). It looks like:
+
+```
+[FoxESS] 3 alerts · 2 critical
+
+[CRIT] 07/08 13:30 Grid Voltage Fault (Home Roof / 60KB…)
+[CRIT] 07/08 12:02 Battery Voltage Fault (Home Roof / 60KB…)
+[WARN] 07/08 09:15 Grid Frequency Fault (Home Roof / 60KB…)
++7 more
+```
+
+Times are shown in the plant's timezone and the whole batch links back to the alarm view.
+
+**Priority** — `PUSHOVER_PRIORITY=auto` (default) sends priority `1` (high, bypasses quiet hours) when the
+batch contains any critical alert, otherwise `0`. Set `-2`, `-1`, `0`, `1` or `2` to force a value; `2`
+(emergency) automatically adds `PUSHOVER_RETRY`/`PUSHOVER_EXPIRE` because Pushover rejects emergency
+messages without them, and repeats until you acknowledge it. Test messages are always priority `0`.
+
+## What gets sent
 
 `FOXESS_ALERT_SCOPE` decides what counts as an alert:
 
@@ -129,6 +173,7 @@ Everything is read from the environment. Defaults in brackets.
 
 | Variable | Description |
 | --- | --- |
+| `NOTIFY_CHANNELS` | [`email`] Any combination of `email` and `pushover` |
 | `MAIL_TO` | Comma separated recipients |
 | `MAIL_CC` | Optional carbon copies |
 | `SMTP_HOST`, `SMTP_PORT` | SMTP server, port defaults to `587` |
@@ -139,6 +184,22 @@ Everything is read from the environment. Defaults in brackets.
 | `MAIL_FROM` | Sender; defaults to `SMTP_USER` |
 | `MAIL_SUBJECT_PREFIX` | [`[FoxESS]`] |
 | `MAIL_TRANSPORT` | [`smtp`] or `json` — writes `.json`/`.html` files to `MAIL_JSON_DIR` |
+
+### Pushover (when the `pushover` channel is enabled)
+
+| Variable | Description |
+| --- | --- |
+| `PUSHOVER_TOKEN` | Application API token from <https://pushover.net/apps> |
+| `PUSHOVER_USER` | User key(s), comma separated; a delivery group key also works |
+| `PUSHOVER_PRIORITY` | [`auto`] `auto`, `-2`, `-1`, `0`, `1` or `2` |
+| `PUSHOVER_MAX_ALERTS` | [`5`] Alerts listed per message, the rest summarised as `+N more` |
+| `PUSHOVER_TITLE_PREFIX` | [`[FoxESS]`] |
+| `PUSHOVER_DEVICE` | Optional devices to target (`phone,tablet`); default all |
+| `PUSHOVER_SOUND` | Optional [sound](https://pushover.net/api#sounds) |
+| `PUSHOVER_URL_TITLE` | [`Open FoxESS Cloud`] Link text for the alarm view |
+| `PUSHOVER_RETRY` / `PUSHOVER_EXPIRE` | [`60` / `3600`] Only used with priority `2` |
+| `PUSHOVER_API_URL` | [`https://api.pushover.net/1/messages.json`] Override for tests/proxies |
+| `PUSHOVER_TIMEOUT_MS` | [`15000`] Per-request timeout |
 
 ### Scheduling
 
@@ -213,6 +274,9 @@ in automatically and retries once; if it persists, the account may need an inter
 is queried in ≤14-day windows; `active` shows only currently open faults. `LOG_LEVEL=debug` prints every
 request's plant, window and row count.
 
+**Pushover says "application token is invalid"** — the token/user key pair is wrong, or the app was
+deleted. `--test-notify` prints the exact API error.
+
 **Emails repeat the same alert** — `state.json` must be writable and persistent (a Docker volume). The
 worker refuses to start if it cannot write there, because without it every poll would re-send.
 
@@ -243,6 +307,10 @@ src/
   policy.js             notification policy (new/all, first run, truncation)
   state.js              state.json: seen alerts, run history
   mailer.js             nodemailer transport (smtp | json)
+  notify/
+    index.js            channel fan-out (email + Pushover), delivery semantics
+    email.js            email channel (templates + SMTP)
+    pushover.js         Pushover channel (message building + API)
   email/template.js     HTML/text rendering (pure, escaped)
   health.js             /health JSON endpoint
   api/

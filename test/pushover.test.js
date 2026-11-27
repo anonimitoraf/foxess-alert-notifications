@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { loadConfig } from '../src/config.js';
+import { createLogger } from '../src/logger.js';
+import {
+  buildAlertNotification,
+  buildFailureNotification,
+  buildTestNotification,
+  createPushoverChannel,
+  PushoverError,
+} from '../src/notify/pushover.js';
+import { startPushoverServer } from './fixtures/pushoverServer.js';
+
+const silent = createLogger({ level: 'silent' });
+
+function configFor(apiUrl, extra = {}) {
+  return loadConfig({
+    FOXESS_USERNAME: 'owner@example.com',
+    FOXESS_PASSWORD: 'secret',
+    NOTIFY_CHANNELS: 'pushover',
+    PUSHOVER_TOKEN: 'app-token',
+    PUSHOVER_USER: 'user-key',
+    PUSHOVER_API_URL: apiUrl,
+    STATE_FILE: '/tmp/pushover-test/state.json',
+    LOG_LEVEL: 'silent',
+    ...extra,
+  });
+}
+
+const alert = (overrides = {}) => ({
+  id: 'a1',
+  title: 'Grid Voltage Fault',
+  severity: 'critical',
+  occurredAt: '2026-07-08T03:30:37.000Z',
+  timezone: 'Australia/Melbourne',
+  site: 'Home Roof',
+  device: 'SN-0001',
+  ...overrides,
+});
+
+test('alert notifications summarise the batch', () => {
+  const config = configFor('http://127.0.0.1:1/x');
+  const built = buildAlertNotification({
+    alerts: [
+      alert(),
+      alert({ id: 'a2', title: 'Battery Low Temperature', severity: 'warning', occurredAt: '2026-07-08T01:00:00.000Z' }),
+    ],
+    sources: [{ label: 'Home Roof · active', url: 'https://www.foxesscloud.com/v2/plants/alarm?GROUPID=1' }],
+    config,
+  });
+
+  assert.equal(built.title, '[FoxESS] 2 alerts · 1 critical, 1 warning');
+  assert.equal(built.priority, 1, 'a critical alert raises the priority');
+  assert.equal(built.url, 'https://www.foxesscloud.com/v2/plants/alarm?GROUPID=1');
+  assert.equal(built.urlTitle, 'Open FoxESS Cloud');
+  // 13:30 local (AEST), not 03:30 UTC
+  assert.match(built.message, /^\[CRIT\] 07\/08 13:30 Grid Voltage Fault \(Home Roof \/ SN-0001\)$/m);
+  assert.match(built.message, /\[WARN\] 07\/08 11:00 Battery Low Temperature/);
+});
+
+test('priority stays normal without critical alerts, and can be overridden', () => {
+  const normal = buildAlertNotification({ alerts: [alert({ severity: 'warning' })], config: configFor('http://x/y') });
+  assert.equal(normal.priority, 0);
+
+  const quiet = buildAlertNotification({
+    alerts: [alert()],
+    config: configFor('http://x/y', { PUSHOVER_PRIORITY: '-1' }),
+  });
+  assert.equal(quiet.priority, -1);
+});
+
+test('long batches are truncated and mention how many were omitted', () => {
+  const alerts = Array.from({ length: 9 }, (_, index) =>
+    alert({ id: `a${index}`, title: `Fault ${index}`, severity: 'info' }),
+  );
+  const built = buildAlertNotification({ alerts, config: configFor('http://x/y', { PUSHOVER_MAX_ALERTS: '3' }) });
+
+  assert.equal(built.message.split('\n').length, 4);
+  assert.match(built.message, /\+6 more/);
+  assert.ok(built.message.length <= 1024);
+});
+
+test('a huge message stays inside the Pushover limit', () => {
+  const alerts = Array.from({ length: 5 }, (_, index) =>
+    alert({ id: `a${index}`, title: 'X'.repeat(80), site: 'Y'.repeat(40), device: 'Z'.repeat(30) }),
+  );
+  const built = buildAlertNotification({ alerts, config: configFor('http://x/y', { PUSHOVER_MAX_ALERTS: '5' }) });
+  assert.ok(built.message.length <= 1024, `message was ${built.message.length} chars`);
+  assert.ok(built.title.length <= 250);
+});
+
+test('failure and test notifications are built', () => {
+  const config = configFor('http://x/y');
+  const failure = buildFailureNotification({ error: new Error('401 Invalid username or password'), attempts: 1, config });
+  assert.match(failure.title, /alert check failed/);
+  assert.match(failure.message, /401 Invalid username or password/);
+  assert.equal(failure.priority, 0);
+
+  const testMessage = buildTestNotification({ config });
+  assert.match(testMessage.title, /test notification/);
+  assert.match(testMessage.message, /Pushover is configured correctly/);
+});
+
+test('delivers a form post with the expected fields', async () => {
+  const server = await startPushoverServer();
+  try {
+    const channel = createPushoverChannel(configFor(server.url), silent);
+    const payload = channel.buildAlerts({ alerts: [alert()], sources: [] });
+    await channel.deliver(payload);
+
+    assert.equal(server.requests.length, 1);
+    const { params, headers } = server.requests[0];
+    assert.equal(params.token, 'app-token');
+    assert.equal(params.user, 'user-key');
+    assert.equal(params.title, payload.title);
+    assert.equal(params.message, payload.message);
+    assert.equal(params.priority, '1');
+    assert.match(headers['content-type'], /application\/x-www-form-urlencoded/);
+    assert.ok(!Object.keys(params).includes('retry'), 'retry is only for emergency priority');
+  } finally {
+    await server.close();
+  }
+});
+
+test('one request per configured user key', async () => {
+  const server = await startPushoverServer();
+  try {
+    const channel = createPushoverChannel(configFor(server.url, { PUSHOVER_USER: 'u1,u2,u3' }), silent);
+    await channel.deliver(channel.buildTest());
+    assert.deepEqual(
+      server.requests.map((request) => request.params.user),
+      ['u1', 'u2', 'u3'],
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test('device and sound are forwarded when configured', async () => {
+  const server = await startPushoverServer();
+  try {
+    const channel = createPushoverChannel(
+      configFor(server.url, { PUSHOVER_DEVICE: 'phone,tablet', PUSHOVER_SOUND: 'siren' }),
+      silent,
+    );
+    await channel.deliver(channel.buildTest());
+    assert.equal(server.requests[0].params.device, 'phone,tablet');
+    assert.equal(server.requests[0].params.sound, 'siren');
+  } finally {
+    await server.close();
+  }
+});
+
+test('emergency priority includes retry and expire', async () => {
+  const server = await startPushoverServer();
+  try {
+    const channel = createPushoverChannel(
+      configFor(server.url, { PUSHOVER_PRIORITY: '2', PUSHOVER_RETRY: '90', PUSHOVER_EXPIRE: '7200' }),
+      silent,
+    );
+    // Test messages are always priority 0, so build a real alert payload.
+    await channel.deliver(channel.buildAlerts({ alerts: [alert()], sources: [] }));
+    const { params } = server.requests[0];
+    assert.equal(params.priority, '2');
+    assert.equal(params.retry, '90');
+    assert.equal(params.expire, '7200');
+  } finally {
+    await server.close();
+  }
+});
+
+test('an API rejection becomes a PushoverError with the service message', async () => {
+  const server = await startPushoverServer({ failUsers: new Set(['user-key']) });
+  try {
+    const channel = createPushoverChannel(configFor(server.url), silent);
+    await assert.rejects(
+      () => channel.deliver(channel.buildTest()),
+      (error) => {
+        assert.ok(error instanceof PushoverError);
+        assert.match(error.message, /user key is invalid/);
+        assert.deepEqual(error.errors, ['user key is invalid']);
+        return true;
+      },
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test('a partial multi-user failure still counts as delivered', async () => {
+  const server = await startPushoverServer({ failUsers: new Set(['u2']) });
+  try {
+    const channel = createPushoverChannel(configFor(server.url, { PUSHOVER_USER: 'u1,u2' }), silent);
+    const result = await channel.deliver(channel.buildTest());
+    assert.equal(result.ok, true);
+    assert.equal(result.failed, 1);
+  } finally {
+    await server.close();
+  }
+});

@@ -128,3 +128,63 @@ test('resolveRoute builds history-mode urls and passes through absolute/explicit
   assert.equal(resolveRoute('https://site.test', '/#/bus/alarm'), 'https://site.test/#/bus/alarm');
   assert.equal(resolveRoute('https://site.test', 'https://x.test/#/a'), 'https://x.test/#/a');
 });
+
+test('notification channels default to email and can be combined', () => {
+  assert.deepEqual(loadConfig(MINIMAL).notify.channels, ['email']);
+
+  const both = loadConfig({
+    ...MINIMAL,
+    NOTIFY_CHANNELS: 'email,pushover',
+    PUSHOVER_TOKEN: 'app-token',
+    PUSHOVER_USER: 'user-key,second-key',
+  });
+  assert.deepEqual(both.notify.channels, ['email', 'pushover']);
+  assert.deepEqual(both.pushover.users, ['user-key', 'second-key']);
+  assert.equal(both.pushover.priority, 'auto');
+  assert.equal(both.pushover.maxAlerts, 5);
+});
+
+test('pushover requires a token and at least one user key', () => {
+  assert.throws(
+    () => loadConfig({ ...MINIMAL, NOTIFY_CHANNELS: 'pushover' }),
+    /PUSHOVER_TOKEN is required.*PUSHOVER_USER is required/s,
+  );
+});
+
+test('pushover-only setups do not need SMTP settings', () => {
+  const config = loadConfig({
+    FOXESS_USERNAME: 'u',
+    FOXESS_PASSWORD: 'p',
+    NOTIFY_CHANNELS: 'pushover',
+    PUSHOVER_TOKEN: 't',
+    PUSHOVER_USER: 'u',
+  });
+  assert.deepEqual(config.notify.channels, ['pushover']);
+});
+
+test('email settings are still required when the email channel is on', () => {
+  assert.throws(
+    () =>
+      loadConfig({
+        FOXESS_USERNAME: 'u',
+        FOXESS_PASSWORD: 'p',
+        NOTIFY_CHANNELS: 'email',
+      }),
+    /SMTP_HOST is required/,
+  );
+});
+
+test('unknown channels and invalid pushover priorities are rejected', () => {
+  assert.throws(() => loadConfig({ ...MINIMAL, NOTIFY_CHANNELS: 'email,telegram' }), /unknown channel\(s\): telegram/);
+  // an empty value means "unset", which falls back to the default channel
+  assert.deepEqual(loadConfig({ ...MINIMAL, NOTIFY_CHANNELS: '' }).notify.channels, ['email']);
+  assert.throws(
+    () => loadConfig({ ...MINIMAL, NOTIFY_CHANNELS: 'pushover', PUSHOVER_TOKEN: 't', PUSHOVER_USER: 'u', PUSHOVER_PRIORITY: '9' }),
+    /PUSHOVER_PRIORITY/,
+  );
+  assert.equal(
+    loadConfig({ ...MINIMAL, NOTIFY_CHANNELS: 'pushover', PUSHOVER_TOKEN: 't', PUSHOVER_USER: 'u', PUSHOVER_PRIORITY: '-1' }).pushover
+      .priority,
+    '-1',
+  );
+});

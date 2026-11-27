@@ -20,11 +20,10 @@ import { parseArgs } from 'node:util';
 import { filterBySeverity, sortAlerts } from './alerts.js';
 import { collectAlerts } from './api/collect.js';
 import { ConfigError, loadConfig } from './config.js';
-import { buildEmail, buildErrorEmail, buildTestEmail } from './email/template.js';
 import { startHealthServer } from './health.js';
 import { createLogger } from './logger.js';
-import { createMailer } from './mailer.js';
-import { capAlerts, selectNotifications } from './policy.js';
+import { createNotifier } from './notify/index.js';
+import { selectNotifications } from './policy.js';
 import {
   markNotified,
   markSeen,
@@ -42,11 +41,12 @@ const USAGE = `
 foxess-alert-notifications - email new FoxESS Cloud alerts
 
 Usage:
-  node src/index.js [--once] [--test-email] [--dry-run] [--debug] [--help]
+  node src/index.js [--once] [--test-email] [--test-notify] [--dry-run] [--debug] [--help]
 
 Flags:
   --once        run a single check and exit (use with cron / Kubernetes CronJob)
   --test-email  send one test email using the configured SMTP settings and exit
+  --test-notify send one test message to every enabled channel and exit
   --dry-run     render and log the email instead of sending it
   --debug       capture screenshots, HTML and API payloads for troubleshooting
   --help        show this help
@@ -60,6 +60,7 @@ function parseCli(argv) {
     options: {
       once: { type: 'boolean', default: false },
       'test-email': { type: 'boolean', default: false },
+      'test-notify': { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
       debug: { type: 'boolean', default: false },
       help: { type: 'boolean', default: false },
@@ -137,33 +138,7 @@ async function withRetry(fn, { attempts = 3, backoffMs = 5_000, logger, label = 
   throw lastError;
 }
 
-/**
- * Renders and sends (or logs, in dry-run mode) the alert email.
- */
-async function sendAlerts({ alerts, sources, config, mailer, logger, dryRun, diagnostics }) {
-  const { alerts: capped, truncated } = capAlerts(alerts, config.alerts.maxAlertsPerEmail);
-
-  const { subject, text, html } = buildEmail({
-    alerts: capped,
-    sources: sources.map((source) => ({ label: source.label, url: source.url })),
-    checkTime: new Date().toISOString(),
-    timezone: config.foxess.timezone,
-    truncated,
-    home: 'FoxESS Cloud',
-  });
-
-  if (dryRun || config.runtime.dryRun) {
-    logger.info('dry-run: email not sent', { subject, recipients: config.mail.to, alerts: capped.length });
-    logger.info(`dry-run email body:\n${text}`);
-    return { sent: false, dryRun: true, subject };
-  }
-
-  await mailer.send({ subject, text, html });
-  logger.info('alert email sent', { subject, recipients: config.mail.to.length, truncated, diagnostics });
-  return { sent: true, subject };
-}
-
-async function runCheck({ config, state, mailer, logger, runtime, source }) {
+async function runCheck({ config, state, notifier, logger, runtime, source }) {
   const now = new Date();
   // Dry runs must not consume the backlog: work on a throwaway copy of the state
   // so `DRY_RUN=true` then a real run still emails everything unseen.
@@ -184,13 +159,14 @@ async function runCheck({ config, state, mailer, logger, runtime, source }) {
       label: 'scrape',
     });
   } catch (error) {
-    return handleCheckFailure({ error, config, state: working, mailer, logger, runtime, now });
+    return handleCheckFailure({ error, config, state: working, notifier, logger, runtime, now });
   }
 
   const filtered = filterBySeverity(scraped.alerts, config.alerts.minSeverity);
   const alerts = sortAlerts(filtered);
   const { newAlerts } = markSeen(working, alerts, now);
   const candidates = selectNotifications({ alerts, newAlerts, isFirstRun, config });
+
 
   logger.info('check completed', {
     ...scraped.diagnostics,
@@ -202,20 +178,22 @@ async function runCheck({ config, state, mailer, logger, runtime, source }) {
     logger.debug('view scanned', { label: source.label, url: source.url, rows: source.rows });
   }
 
-  let email = { sent: false };
+  let delivery = { delivered: false, results: [] };
   if (candidates.length > 0) {
-    email = await sendAlerts({
+    delivery = await notifier.notifyAlerts({
       alerts: candidates,
       sources: scraped.sources,
-      config,
-      mailer,
-      logger,
       diagnostics: scraped.diagnostics,
     });
-    if (email.sent) markNotified(working, candidates, now);
+    if (delivery.delivered) markNotified(working, candidates, now);
+    logger.info('alerts notified', {
+      channels: notifier.channelNames,
+      delivered: delivery.delivered,
+      results: delivery.results,
+    });
   } else if (config.alerts.notifyOnEmpty) {
-    await sendAlerts({ alerts: [], sources: scraped.sources, config, mailer, logger, diagnostics: scraped.diagnostics });
-    logger.info('no new alerts; sent "all clear" email because NOTIFY_ON_EMPTY=true');
+    delivery = await notifier.notifyAlerts({ alerts: [], sources: scraped.sources, diagnostics: scraped.diagnostics });
+    logger.info('no new alerts; sent "all clear" notification because NOTIFY_ON_EMPTY=true');
   } else {
     logger.info('no new alerts to notify', { activeInWindow: alerts.length });
   }
@@ -227,8 +205,9 @@ async function runCheck({ config, state, mailer, logger, runtime, source }) {
       status: 'ok',
       alertsInWindow: alerts.length,
       newAlerts: newAlerts.length,
-      notified: email.sent ? candidates.length : 0,
-      emailed: email.sent,
+      notified: delivery.delivered ? candidates.length : 0,
+      delivered: delivery.delivered,
+      channels: notifier.channelNames,
       diagnostics: scraped.diagnostics,
     },
     now,
@@ -245,34 +224,23 @@ async function runCheck({ config, state, mailer, logger, runtime, source }) {
   runtime.lastError = null;
   runtime.seenAlerts = seenCount(config.runtime.dryRun ? state : working);
 
-  return { ok: true, alerts, newAlerts, email, diagnostics: scraped.diagnostics };
+  return { ok: true, alerts, newAlerts, delivery, diagnostics: scraped.diagnostics };
 }
 
-async function handleCheckFailure({ error, config, state, mailer, logger, runtime, now }) {
+async function handleCheckFailure({ error, config, state, notifier, logger, runtime, now }) {
   logger.error('alert check failed', { error: error.message, name: error.name, url: error.details?.url });
 
   recordError(state, error, now);
   pruneSeen(state, { now, retentionDays: config.alerts.stateRetentionDays });
 
-  let emailed = false;
+  let notified = false;
   if (config.alerts.notifyOnError && shouldNotifyError(state, { now, cooldownHours: config.alerts.errorNotifyCooldownHours })) {
     try {
-      const { subject, text, html } = buildErrorEmail({
-        error,
-        checkTime: now.toISOString(),
-        timezone: config.foxess.timezone,
-        attempts: error.attempts ?? 1,
-      });
-      if (config.runtime.dryRun) {
-        logger.info('dry-run: failure email not sent', { subject });
-        logger.info(`dry-run failure email body:\n${text}`);
-      } else {
-        await mailer.send({ subject, text, html });
-        emailed = true;
-        recordErrorNotified(state, now);
-      }
-    } catch (mailError) {
-      logger.error('could not send failure notification', { error: mailError.message });
+      const result = await notifier.notifyFailure({ error, attempts: error.attempts ?? 1 });
+      notified = result.delivered;
+      if (notified) recordErrorNotified(state, now);
+    } catch (notifyError) {
+      logger.error('could not send failure notification', { error: notifyError.message });
     }
   } else if (config.alerts.notifyOnError) {
     logger.info('skipping failure notification (cooldown)', {
@@ -281,7 +249,7 @@ async function handleCheckFailure({ error, config, state, mailer, logger, runtim
     });
   }
 
-  recordRun(state, { status: 'error', notified: emailed ? 1 : 0, error: error.message }, now, { markFirstRun: false });
+  recordRun(state, { status: 'error', notified: notified ? 1 : 0, error: error.message }, now, { markFirstRun: false });
   if (config.runtime.dryRun) {
     logger.info('dry-run: state not persisted');
   } else {
@@ -294,33 +262,25 @@ async function handleCheckFailure({ error, config, state, mailer, logger, runtim
   runtime.lastError = { at: now.toISOString(), message: error.message };
   runtime.seenAlerts = seenCount(state);
 
-  return { ok: false, error, emailed };
+  return { ok: false, error, notified };
 }
 
-/** `--test-email`: prove the SMTP path works without touching FoxESS or state.json. */
-async function sendTestEmail(config, logger) {
-  const mailer = createMailer(config, logger.child('mail'));
-  const { subject, text, html } = buildTestEmail({ config, timezone: config.foxess.timezone });
-
+/** `--test-email` / `--test-notify`: prove delivery works without touching FoxESS or state.json. */
+async function sendTestNotification(config, logger, { only, label }) {
+  const notifier = createNotifier(config, logger);
   try {
-    if (config.runtime.dryRun) {
-      logger.info('dry-run: test email not sent', { subject, recipients: config.mail.to });
-      logger.info(`dry-run test email body:\n${text}`);
-      return 0;
-    }
-    await mailer.send({ subject, text, html });
-    logger.info('test email sent', { subject, recipients: config.mail.to, transport: config.mail.transport });
+    const result = await notifier.notifyTest({ only });
+    logger.info(`${label} sent`, {
+      channels: notifier.channelNames.join(','),
+      delivered: result.delivered,
+      dryRun: Boolean(result.dryRun),
+    });
     return 0;
   } catch (error) {
-    logger.error('could not send the test email', {
-      error: error.message,
-      host: config.mail.host,
-      port: config.mail.port,
-      user: config.mail.user,
-    });
+    logger.error(`could not send the ${label}`, { error: error.message });
     return 1;
   } finally {
-    mailer.close();
+    notifier.close();
   }
 }
 
@@ -353,7 +313,10 @@ async function main() {
   const logger = createLogger({ level: config.runtime.logLevel, scope: 'foxess' });
 
   if (cli['test-email']) {
-    return sendTestEmail(config, logger);
+    return sendTestNotification(config, logger, { only: ['email'], label: 'test email' });
+  }
+  if (cli['test-notify']) {
+    return sendTestNotification(config, logger, { label: 'test notification' });
   }
 
   try {
@@ -367,7 +330,7 @@ async function main() {
   }
 
   const state = await readState(config.runtime.stateFile);
-  const mailer = createMailer(config, logger.child('mail'));
+  const notifier = createNotifier(config, logger);
   let source;
   try {
     source = await loadSource(config);
@@ -396,6 +359,7 @@ async function main() {
     intervalMinutes: Math.round(config.schedule.intervalMs / 60_000),
     notifyMode: config.alerts.notifyMode,
     dryRun: config.runtime.dryRun,
+    channels: config.notify.channels,
     transport: config.mail.transport,
     stateFile: config.runtime.stateFile,
   });
@@ -418,7 +382,7 @@ async function main() {
       /* already logged */
     }
     await health.close();
-    mailer.close();
+    notifier.close();
     await writeState(config.runtime.stateFile, state).catch(() => {});
     logger.info('stopped');
   };
@@ -434,7 +398,7 @@ async function main() {
     runtime.running = true;
     const startedAt = Date.now();
     try {
-      const result = await runCheck({ config, state, mailer, logger, runtime, source });
+      const result = await runCheck({ config, state, notifier, logger, runtime, source });
       if (!result.ok) exitCode = 1;
       return result;
     } catch (error) {
@@ -452,7 +416,7 @@ async function main() {
   if (config.schedule.runOnce) {
     const result = await execute('once');
     await health.close();
-    mailer.close();
+    notifier.close();
     return result.ok ? 0 : 1;
   }
 
