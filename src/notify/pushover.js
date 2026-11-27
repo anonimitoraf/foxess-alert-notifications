@@ -112,12 +112,24 @@ export function buildFailureNotification({ error, attempts = 1, config }) {
   };
 }
 
+const PRIORITY_LABEL = {
+  '-2': 'lowest, no notification sound',
+  '-1': 'low, quiet hours respected',
+  0: 'normal',
+  1: 'high, bypasses quiet hours',
+  2: 'emergency, repeats until acknowledged',
+};
+
 export function buildTestNotification({ config }) {
+  const priority = Number(config.pushover.testPriority ?? 0);
+  const label = PRIORITY_LABEL[String(priority)] ?? String(priority);
+
   return {
-    title: trim(`${config.pushover.titlePrefix} test notification`, TITLE_LIMIT),
+    title: trim(`${config.pushover.titlePrefix} test notification (priority ${priority})`, TITLE_LIMIT),
     message: [
       'Pushover is configured correctly.',
       '',
+      `Priority: ${priority} — ${label}`,
       `Mode: ${config.foxess.mode}`,
       `Scope: ${config.foxess.mode === 'api' ? config.api.scope : config.foxess.routes.join(', ')}`,
       `Poll: every ${Math.round(config.schedule.intervalMs / 60_000)} min`,
@@ -125,7 +137,7 @@ export function buildTestNotification({ config }) {
       '',
       'No alerts were checked and no state was modified by this test.',
     ].join('\n'),
-    priority: 0,
+    priority,
   };
 }
 
@@ -202,6 +214,9 @@ export function createPushoverChannel(config, logger, { fetchImpl = globalThis.f
       title: payload.title,
       priority: payload.priority,
       recipients: config.pushover.users.length - failures.length,
+      ...(Number(payload.priority) === 2
+        ? { retrySeconds: config.pushover.retry, expireSeconds: config.pushover.expire }
+        : {}),
     });
     return { ok: true, failed: failures.length };
   }

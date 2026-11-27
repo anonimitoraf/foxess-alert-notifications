@@ -120,6 +120,21 @@ test('a huge message stays inside the Pushover limit', () => {
   assert.ok(built.title.length <= 250);
 });
 
+test('test notifications carry their priority in the title and body', () => {
+  const normal = buildTestNotification({ config: configFor('http://x/y') });
+  assert.equal(normal.priority, 0);
+  assert.match(normal.title, /priority 0/);
+  assert.match(normal.message, /Priority: 0 — normal/);
+
+  const emergency = buildTestNotification({ config: configFor('http://x/y', { PUSHOVER_TEST_PRIORITY: '2' }) });
+  assert.equal(emergency.priority, 2);
+  assert.match(emergency.message, /emergency, repeats until acknowledged/);
+
+  const high = buildTestNotification({ config: configFor('http://x/y', { PUSHOVER_TEST_PRIORITY: '1' }) });
+  assert.equal(high.priority, 1);
+  assert.match(high.message, /bypasses quiet hours/);
+});
+
 test('failure and test notifications are built', () => {
   const config = configFor('http://x/y');
   const failure = buildFailureNotification({ error: new Error('401 Invalid username or password'), attempts: 1, config });

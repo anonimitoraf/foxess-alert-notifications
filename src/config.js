@@ -234,6 +234,8 @@ export function loadConfig(env = process.env, { requireCredentials = true } = {}
       // below stay normal (0) so a warning never nags until acknowledged.
       criticalPriority: readPriority(env, 'PUSHOVER_CRITICAL_PRIORITY', '2'),
       errorPriority: readPriority(env, 'PUSHOVER_ERROR_PRIORITY', '0'),
+      // Test messages are 0 unless explicitly raised, so a test cannot page you.
+      testPriority: readPriority(env, 'PUSHOVER_TEST_PRIORITY', '0'),
       titlePrefix: readString(env, 'PUSHOVER_TITLE_PREFIX', '[FoxESS]'),
       urlTitle: readString(env, 'PUSHOVER_URL_TITLE', 'Open FoxESS Cloud'),
       maxAlerts: readInt(env, 'PUSHOVER_MAX_ALERTS', 5, { min: 1, max: 20 }),

@@ -207,6 +207,7 @@ Everything is read from the environment. Defaults in brackets.
 | `PUSHOVER_PRIORITY` | [`auto`] `auto`, `-2`, `-1`, `0`, `1` or `2` (overrides the mapping) |
 | `PUSHOVER_CRITICAL_PRIORITY` | [`2`] Priority for batches with an error-level alert |
 | `PUSHOVER_ERROR_PRIORITY` | [`0`] Priority for the monitor's own failures |
+| `PUSHOVER_TEST_PRIORITY` | [`0`] Priority for `--test-notify`, so you can preview each level |
 | `PUSHOVER_MAX_ALERTS` | [`5`] Alerts listed per message, the rest summarised as `+N more` |
 | `PUSHOVER_TITLE_PREFIX` | [`[FoxESS]`] |
 | `PUSHOVER_DEVICE` | Optional devices to target (`phone,tablet`); default all |
